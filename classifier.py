@@ -7,6 +7,14 @@ from config import LlamaConfig
 from llama import load_pretrained
 from tokenizer import Tokenizer
 
+
+def last_token_hidden_states(hidden_states, input_ids, pad_id):
+	positions = torch.arange(input_ids.shape[1], device=input_ids.device)
+	last_token_indices = positions.masked_fill(input_ids.eq(pad_id), -1).max(dim=1).values
+	batch_indices = torch.arange(input_ids.shape[0], device=input_ids.device)
+	return hidden_states[batch_indices, last_token_indices]
+
+
 class LlamaZeroShotClassifier(torch.nn.Module):
 	def __init__(self, config: LlamaConfig, tokenizer: Tokenizer, label_names: list[str]):
 		super(LlamaZeroShotClassifier, self).__init__()
@@ -30,6 +38,31 @@ class LlamaZeroShotClassifier(torch.nn.Module):
 			label_probabilities[:, i] = total_log_prob[:, 0]
 		return label_probabilities
 
+
+class LlamaCalibratedClassifier(LlamaZeroShotClassifier):
+	def __init__(self, config, tokenizer, label_names):
+		super().__init__(config, tokenizer, label_names)
+		if any(len(ids) != 1 for ids in self.label_name_ids):
+			raise ValueError('Calibrated prompting requires single-token labels')
+		self.register_buffer('label_ids', torch.tensor([ids[0] for ids in self.label_name_ids]))
+		self.register_buffer('prior_scores', torch.zeros(self.num_labels))
+
+	def label_scores(self, input_ids):
+		hidden_states = self.llama.encode(input_ids, is_causal=True)
+		pooled = last_token_hidden_states(hidden_states, input_ids, self.tokenizer.pad_id)
+		return F.linear(pooled, self.llama.output.weight[self.label_ids])
+
+	@torch.no_grad()
+	def calibrate(self, prompt):
+		ids = self.tokenizer.encode(prompt, bos=True, eos=False)
+		input_ids = torch.tensor([ids], device=self.label_ids.device)
+		self.prior_scores.copy_(self.label_scores(input_ids)[0])
+
+	def forward(self, input_ids):
+		# Logit differences rank labels by the ratio of their conditional probabilities.
+		return self.label_scores(input_ids) - self.prior_scores
+
+
 class LlamaEmbeddingClassifier(torch.nn.Module):
 	def __init__(self, config):
 		super(LlamaEmbeddingClassifier, self).__init__()
@@ -44,6 +77,7 @@ class LlamaEmbeddingClassifier(torch.nn.Module):
 
 		self.dropout = torch.nn.Dropout(config.hidden_dropout_prob)
 		self.classifier_head = torch.nn.Linear(self.llama.config.dim, self.num_labels)
+		self.pad_id = Tokenizer().pad_id
 
 	def forward(self, input_ids):
 		'''
@@ -54,5 +88,8 @@ class LlamaEmbeddingClassifier(torch.nn.Module):
 		   logits (unnormalized probabilities) over all classes.
 		3) Take the log-softmax of the logits and return log-probabilities over all classes.
 		'''
-		# todo
-		raise NotImplementedError
+		hidden_states = self.llama.encode(input_ids)
+		# Batches are right-padded by Tokenizer.pad_id; gather each row's last real token.
+		pooled = last_token_hidden_states(hidden_states, input_ids, self.pad_id)
+		logits = self.classifier_head(self.dropout(pooled))
+		return F.log_softmax(logits, dim=-1, dtype=torch.float32)

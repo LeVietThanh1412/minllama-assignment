@@ -50,10 +50,21 @@ def apply_rotary_emb(
 
     _, seqlen, _, _ = query.shape
     device = query.device
-    # todo
-    #
-    # Please refer to slide 22 in https://phontron.com/class/anlp2024/assets/slides/anlp-05-transformers.pdf
-    # and Section 3 in https://arxiv.org/abs/2104.09864.
+    if head_dim % 2 != 0:
+        raise ValueError("head_dim must be even for rotary embeddings")
+    if query.shape[-1] != head_dim or key.shape[-1] != head_dim:
+        raise ValueError("query and key last dimensions must equal head_dim")
+    if query.shape[1] != key.shape[1]:
+        raise ValueError("query and key must have the same sequence length")
+    if seqlen > max_seq_len:
+        raise ValueError("sequence length exceeds max_seq_len")
+
+    # Llama pairs adjacent dimensions: (x0, x1), (x2, x3), ... .
+    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
+    positions = torch.arange(seqlen, device=device).float()
+    angles = torch.outer(positions, inv_freq)
+    cos = angles.cos()[None, :, None, :]
+    sin = angles.sin()[None, :, None, :]
 
     # reshape xq and xk to match the complex representation
     query_real, query_imag = query.float().reshape(query.shape[:-1] + (-1, 2)).unbind(-1)
@@ -67,9 +78,11 @@ def apply_rotary_emb(
     # Then, combine these trigonometric values with the tensors query_real, query_imag,
     # key_real, and key_imag.
 
-    raise NotImplementedError
-
-    query_out = None
-    key_out = None
+    query_out = torch.empty_like(query)
+    key_out = torch.empty_like(key)
+    query_out[..., 0::2] = query_real * cos - query_imag * sin
+    query_out[..., 1::2] = query_real * sin + query_imag * cos
+    key_out[..., 0::2] = key_real * cos - key_imag * sin
+    key_out[..., 1::2] = key_real * sin + key_imag * cos
     # Return the rotary position embeddings for the query and key tensors
     return query_out, key_out

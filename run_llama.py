@@ -1,20 +1,22 @@
-from contextlib import nullcontext
+import argparse
 import json
-import time, random, numpy as np, argparse, sys, re, os
+import random
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
+from typing import Optional
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
-from sklearn.metrics import classification_report, f1_score, recall_score, accuracy_score
+from sklearn.metrics import accuracy_score, f1_score
 
-# change it with respect to the original model
-from classifier import LlamaZeroShotClassifier, LlamaEmbeddingClassifier
-from llama import Llama, load_pretrained
+from classifier import LlamaCalibratedClassifier, LlamaEmbeddingClassifier, LlamaZeroShotClassifier
+from llama import load_pretrained
 from optimizer import AdamW
 from tokenizer import Tokenizer
 from tqdm import tqdm
-from typing import Optional
 
 
 TQDM_DISABLE=False
@@ -72,9 +74,9 @@ def create_data(filename, tokenizer: Tokenizer, flag: str ='train', lower: bool 
 	num_labels = {}
 	data = []
 
-	with open(filename, 'r') as fp:
+	with open(filename, 'r', encoding='utf-8') as fp:
 		for line in fp:
-			label, org_sent = line.split(' ||| ')
+			label, org_sent = line.split(' ||| ', 1)
 			if lower:
 				org_sent = org_sent.lower()
 			sent = org_sent.strip()
@@ -88,10 +90,13 @@ def create_data(filename, tokenizer: Tokenizer, flag: str ='train', lower: bool 
 	print(f"load {len(data)} data from {filename}")
 	if flag == 'train':
 		return data, len(num_labels)
-	else:
-		return data
+	if flag == 'test' and Path(filename).name == 'cfimdb-test.txt' and num_labels.keys() == {0}:
+		# This copy of the unlabeled CFIMDB test split uses 0 as its placeholder.
+		return [(sent, -1, tokens) for sent, _, tokens in data]
+	return data
 
 # perform model evaluation in terms of the accuracy and f1 score.
+@torch.no_grad()
 def model_eval(dataloader, model, device):
 	model.eval() # switch to eval model, will turn off randomness like dropout
 	y_true = []
@@ -111,8 +116,11 @@ def model_eval(dataloader, model, device):
 		y_pred.extend(preds)
 		sents.extend(b_sents)
 
-	f1 = f1_score(y_true, y_pred, average='macro')
-	acc = accuracy_score(y_true, y_pred)
+	gold = np.asarray(y_true)
+	predictions = np.asarray(y_pred)
+	labeled = gold >= 0
+	acc = accuracy_score(gold[labeled], predictions[labeled]) if labeled.any() else None
+	f1 = f1_score(gold[labeled], predictions[labeled], average='macro', zero_division=0) if labeled.any() else None
 
 	return acc, f1, y_pred, y_true, sents
 
@@ -127,7 +135,15 @@ def save_model(model, optimizer, args, config, filepath):
 		'torch_rng': torch.random.get_rng_state(),
 	}
 
-	torch.save(save_info, filepath)
+	checkpoint_path = Path(filepath)
+	checkpoint_file = NamedTemporaryFile(mode='wb', dir=checkpoint_path.parent, delete=False)
+	temporary_path = Path(checkpoint_file.name)
+	try:
+		with checkpoint_file:
+			torch.save(save_info, checkpoint_file)
+		temporary_path.replace(checkpoint_path)
+	finally:
+		temporary_path.unlink(missing_ok=True)
 	print(f"save the model to {filepath}")
 
 def train(args):
@@ -162,7 +178,9 @@ def train(args):
 	lr = args.lr
 	## specify the optimizer
 	optimizer = AdamW(model.parameters(), lr=lr)
-	best_dev_acc = 0
+	best_dev_acc = -1
+	use_bfloat16 = args.use_gpu and torch.cuda.is_bf16_supported()
+	checkpoint_dir = Path(args.filepath).parent
 
 	## run for the specified number of epochs
 	for epoch in tqdm(range(args.epochs)):
@@ -176,8 +194,9 @@ def train(args):
 			b_labels = b_labels.to(device)
 
 			optimizer.zero_grad()
-			logits = model(b_ids)
-			loss = F.nll_loss(logits, b_labels.view(-1), reduction='sum') / args.batch_size
+			with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
+				logits = model(b_ids)
+				loss = F.nll_loss(logits, b_labels.view(-1), reduction='sum') / args.batch_size
 
 			loss.backward()
 			optimizer.step()
@@ -192,44 +211,38 @@ def train(args):
 
 		if dev_acc > best_dev_acc:
 			best_dev_acc = dev_acc
+			args.filepath = str(checkpoint_dir / f'epoch-{epoch + 1}.pt')
 			save_model(model, optimizer, args, config, args.filepath)
 
 		print(f"epoch {epoch}: train loss :: {train_loss :.3f}, train acc :: {train_acc :.3f}, dev acc :: {dev_acc :.3f}")
 
 def generate_sentence(args, prefix, outfile, max_new_tokens = 75, temperature = 0.0):
-	with torch.no_grad():
-		device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
-		ctx = torch.amp.autocast(device_type="cuda", dtype=torch.float32) if args.use_gpu else nullcontext()
-		llama = load_pretrained(args.pretrained_model_path)
-		llama = llama.to(device)
-		print(f"load model from {args.pretrained_model_path}")
-		enc = Tokenizer(args.max_sentence_len)
-
-		start_ids = enc.encode(prefix, bos=True, eos=False)
-		x = (torch.tensor(start_ids, dtype=torch.long, device=device)[None, ...])
-
-		# run generation
-		with torch.no_grad():
-			with ctx:
-				y = llama.generate(x, max_new_tokens, temperature=temperature)
-				sentence = enc.decode(y[0].tolist())
-				print(f"Temperature is {temperature}")
-				print(sentence)
-				print('---------------')
-				writer = open(outfile, 'w')
-				writer.write(sentence)
-				print(f"Wrote generated sentence to {outfile}.")
-				writer.close()
+	device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
+	llama = load_pretrained(args.pretrained_model_path).to(device).eval()
+	print(f"load model from {args.pretrained_model_path}")
+	enc = Tokenizer(args.max_sentence_len)
+	start_ids = enc.encode(prefix, bos=True, eos=False)
+	x = torch.tensor([start_ids], dtype=torch.long, device=device)
+	y = llama.generate(x, max_new_tokens, temperature=temperature)
+	sentence = enc.decode(y[0].tolist())
+	print(f"Temperature is {temperature}")
+	print(sentence)
+	print('---------------')
+	Path(outfile).write_text(sentence, encoding='utf-8')
+	print(f"Wrote generated sentence to {outfile}.")
 
 def write_predictions_to_file(split: str, outfile: str, acc: float, pred: list[str], sents: list[str]):
-	with open(outfile, "w+") as f:
-		print(f"{split} acc :: {acc :.3f}")
+	with open(outfile, "w", encoding="utf-8") as f:
+		accuracy = f"{acc:.3f}" if acc is not None else "N/A (no gold labels)"
+		print(f"{split} acc :: {accuracy}")
 		for s, p in zip(sents, pred):
 			f.write(f"{p} ||| {s}\n")
 
 def test_with_prompting(args):
-	assert args.dev_out.endswith("dev-prompting-output.txt"), 'For saving prompting results, please set the dev_out argument as "<dataset>-dev-prompting-output.txt"'
-	assert args.test_out.endswith("test-prompting-output.txt"), 'For saving prompting results, please set the test_out argument as "<dataset>-test-prompting-output.txt"'
+	calibrated = getattr(args, 'calibrated_prompting', False)
+	output_kind = "advanced" if calibrated else "prompting"
+	assert args.dev_out.endswith(f"dev-{output_kind}-output.txt"), f'Expected <dataset>-dev-{output_kind}-output.txt'
+	assert args.test_out.endswith(f"test-{output_kind}-output.txt"), f'Expected <dataset>-test-{output_kind}-output.txt'
 
 	with torch.no_grad():
 
@@ -254,8 +267,12 @@ def test_with_prompting(args):
 		else:
 			label_name_str = ", ".join(label_names[:-1]) + ", or " + label_names[-1]
 		prompt_suffix=f"Is this movie {label_name_str}? This movie is "
-		model = LlamaZeroShotClassifier(config, tokenizer, label_names)
-		model = model.to(device)
+		if calibrated:
+			prompt_suffix = "Overall, this movie was"
+			model = LlamaCalibratedClassifier(config, tokenizer, label_names).to(device).eval()
+			model.calibrate(f"N/A {prompt_suffix}")
+		else:
+			model = LlamaZeroShotClassifier(config, tokenizer, label_names).to(device)
 
 		dev_data = create_data(args.dev, tokenizer, 'valid', eos=False, prompt_suffix=prompt_suffix)
 		dev_dataset = LlamaDataset(dev_data, args, eos=False)
@@ -276,7 +293,8 @@ def test(args):
 	assert args.test_out.endswith("test-finetuning-output.txt"), 'For saving finetuning results, please set the test_out argument as "<dataset>-test-finetuning-output.txt"'
 	with torch.no_grad():
 		device = torch.device('cuda') if args.use_gpu else torch.device('cpu')
-		saved = torch.load(args.filepath)
+		# This checkpoint was written by train() and includes config and RNG state.
+		saved = torch.load(args.filepath, map_location='cpu', weights_only=False)
 		config = saved['model_config']
 		model = LlamaEmbeddingClassifier(config)
 		model.load_state_dict(saved['model'])
@@ -311,6 +329,8 @@ def get_args():
 						help='prompt: the Llama parameters are frozen; finetune: Llama parameters are updated',
 						choices=('generate', 'prompt', 'finetune'), default="generate")
 	parser.add_argument("--use_gpu", action='store_true')
+	parser.add_argument("--calibrated_prompting", action='store_true',
+						help='use causal attention and contextual calibration with --option prompt')
 	parser.add_argument("--generated_sentence_low_temp_out", type=str, default="generated-sentence-temp-0.txt")
 	parser.add_argument("--generated_sentence_high_temp_out", type=str, default="generated-sentence-temp-1.txt")
 	parser.add_argument("--dev_out", type=str, default="cfimdb-dev-prompting-output.txt")
@@ -323,12 +343,13 @@ def get_args():
 						default=2e-5)
 
 	args = parser.parse_args()
+	if args.calibrated_prompting and args.option != 'prompt':
+		parser.error('--calibrated_prompting requires --option prompt')
 	print(f"args: {vars(args)}")
 	return args
 
 if __name__ == "__main__":
 	args = get_args()
-	args.filepath = f'{args.option}-{args.epochs}-{args.lr}.pt' # save path
 	seed_everything(args.seed)  # fix the seed for reproducibility
 
 	if args.option == "generate":
@@ -342,12 +363,10 @@ if __name__ == "__main__":
 		# Solve this task with prompted language modeling
 		test_with_prompting(args)
 	elif args.option == "finetune":
-		# Step 3
-		# Finetune a classification model
-		train(args)
-
-		# Step 4
-		# Evaluate your model on the dev and test sets
-		test(args)
+		with TemporaryDirectory(prefix='minllama-') as checkpoints:
+			args.filepath = str(Path(checkpoints) / 'epoch-1.pt')
+			# Fine-tune, then evaluate the checkpoint with the best dev accuracy.
+			train(args)
+			test(args)
 	else:
 		raise ValueError(f"Invalid option: {args.option}")
